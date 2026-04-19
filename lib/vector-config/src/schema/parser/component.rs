@@ -84,6 +84,10 @@ impl QueryableSchema for ComponentSchema<'_> {
     fn has_flag_attribute(&self, key: &str) -> Result<bool, QueryError> {
         self.schema.has_flag_attribute(key)
     }
+
+    fn as_schema_object(&self) -> &SchemaObject {
+        self.schema
+    }
 }
 
 impl<'a> TryFrom<SimpleSchema<'a>> for ComponentSchema<'a> {

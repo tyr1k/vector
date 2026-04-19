@@ -37,15 +37,6 @@ pub struct SchemaQuerier {
 }
 
 impl SchemaQuerier {
-    /// Creates a `SchemaQuerier` based on the schema file located at `schema_path`.
-    ///
-    /// # Errors
-    ///
-    /// If no file exists at the given schema path, or there is an I/O error during loading the file
-    /// (permissions, etc), then an error variant will be returned.
-    ///
-    /// If the file does not contain valid JSON, or cannot be deserialized as a schema, then an
-    /// error variant will be returned.
     pub fn from_schema<P: AsRef<Path>>(schema_path: P) -> Result<Self, QueryError> {
         let reader = File::open(schema_path).map(BufReader::new)?;
         let schema = serde_json::from_reader(reader)?;
@@ -53,14 +44,26 @@ impl SchemaQuerier {
         Ok(Self { schema })
     }
 
+    pub fn resolve_ref(&self, reference: &str) -> Result<SimpleSchema<'_>, QueryError> {
+        let key = reference
+            .strip_prefix("#/definitions/")
+            .or_else(|| reference.strip_prefix("#/$defs/"))
+            .ok_or(QueryError::NoMatches)?;
+
+        let schema = self
+            .schema
+            .definitions
+            .get(key)
+            .ok_or(QueryError::NoMatches)?;
+
+        Ok(schema_to_simple_schema(schema))
+    }
+
     pub fn query(&self) -> SchemaQueryBuilder<'_> {
         SchemaQueryBuilder::from_schema(&self.schema)
     }
 }
 
-/// A query builder for querying against a root schema.
-///
-/// All constraints are applied in a boolean AND fashion.
 pub struct SchemaQueryBuilder<'a> {
     schema: &'a RootSchema,
     attributes: Vec<CustomAttribute>,
@@ -74,14 +77,6 @@ impl<'a> SchemaQueryBuilder<'a> {
         }
     }
 
-    /// Adds a constraint on the given custom attribute key/value.
-    ///
-    /// Can be used multiple times to match schemas against multiple attributes.
-    ///
-    /// Custom attributes are strongly matched: a flag attribute can only match a flag attribute,
-    /// not a key/value attribute, and vice versa. For key/value attributes where the attribute in
-    /// the schema itself has multiple values, the schema is considered a match so long as it
-    /// contains the value specified in the query.
     pub fn with_custom_attribute_kv<K, V>(mut self, key: K, value: V) -> Self
     where
         K: Into<String>,
@@ -94,18 +89,13 @@ impl<'a> SchemaQueryBuilder<'a> {
         self
     }
 
-    /// Executes the query, returning all matching schemas.
     pub fn run(self) -> Vec<SimpleSchema<'a>> {
         let mut matches = Vec::new();
 
-        // Search through all defined schemas.
         'schema: for schema_definition in self.schema.definitions.values() {
             match schema_definition {
-                // We don't match against boolean schemas because there's nothing to match against.
                 Schema::Bool(_) => continue,
                 Schema::Object(schema_object) => {
-                    // If we have custom attribute matches defined, but the schema has no metadata,
-                    // it's not possible for it to match, so just bail out early.
                     let has_attribute_matchers = !self.attributes.is_empty();
                     let schema_metadata = schema_object.extensions.get(constants::METADATA);
                     if has_attribute_matchers && schema_metadata.is_none() {
@@ -121,22 +111,15 @@ impl<'a> SchemaQueryBuilder<'a> {
                                 CustomAttribute::KeyValue {
                                     key,
                                     value: attr_value,
-                                } => {
-                                    schema_attributes.get(key).is_some_and(|value| match value {
-                                        // Check string values directly.
-                                        Value::String(schema_attr_value) => {
-                                            schema_attr_value == attr_value
-                                        }
-                                        // For arrays, try and convert each item to a string, and
-                                        // for the values that are strings, see if they match.
-                                        Value::Array(schema_attr_values) => {
-                                            schema_attr_values.iter().any(|value| {
-                                                value.as_str().is_some_and(|s| s == attr_value)
-                                            })
-                                        }
-                                        _ => false,
-                                    })
-                                }
+                                } => schema_attributes.get(key).is_some_and(|value| match value {
+                                    Value::String(schema_attr_value) => {
+                                        schema_attr_value == attr_value
+                                    }
+                                    Value::Array(schema_attr_values) => {
+                                        schema_attr_values.iter().any(|value| value == attr_value)
+                                    }
+                                    schema_attr_value => schema_attr_value == attr_value,
+                                }),
                             };
 
                             if !attr_matched {
@@ -153,14 +136,9 @@ impl<'a> SchemaQueryBuilder<'a> {
         matches
     }
 
-    /// Executes the query, returning a single matching schema.
-    ///
-    /// # Errors
-    ///
-    /// If no schemas match, or more than one schema matches, then an error variant will be
-    /// returned.
     pub fn run_single(self) -> Result<SimpleSchema<'a>, QueryError> {
         let mut matches = self.run();
+
         match matches.len() {
             0 => Err(QueryError::NoMatches),
             1 => Ok(matches.remove(0)),
@@ -175,51 +153,11 @@ pub enum OneOrMany<T> {
 }
 
 pub enum SchemaType<'a> {
-    /// A set of subschemas in which all must match.
-    ///
-    /// Referred to as an `allOf` schema in JSON Schema.
-    ///
-    /// For a given input, the input is only valid if it is valid against all specified subschemas.
     AllOf(Vec<SimpleSchema<'a>>),
-
-    /// A set of subschemas in which only one must match.
-    ///
-    /// Referred to as a `oneOf` schema in JSON Schema.
-    ///
-    /// For a given input, the input is only valid if it is valid against exactly one of the
-    /// specified subschemas.
     OneOf(Vec<SimpleSchema<'a>>),
-
-    /// A set of subschemas in which at least one must match.
-    ///
-    /// Referred to as a `anyOf` schema in JSON Schema.
-    ///
-    /// For a given input, the input is only valid if it is valid against at least one of the
-    /// specified subschemas.
     AnyOf(Vec<SimpleSchema<'a>>),
-
-    /// A schema that matches a well-known, constant value.
-    ///
-    /// Referred to by the `const` field in JSON Schema.
-    ///
-    /// For a given input, the input is only valid if it matches the value specified by `const`
-    /// exactly. The value can be any valid JSON value.
     Constant(&'a Value),
-
-    /// A schema that matches one of many well-known, constant values.
-    ///
-    /// Referred to by the `enum` field in JSON Schema.
-    ///
-    /// For a given input, the input is only valid if it matches one of the values specified by
-    /// `enum` exactly. The values can be any valid JSON value.
     Enum(&'a Vec<Value>),
-
-    /// A typed schema that matches a JSON data type.
-    ///
-    /// Referred to by the `type` field in JSON Schema.
-    ///
-    /// For a given input, the input is only valid if it is the same type as one of the types
-    /// specified by `type`. A schema can allow multiple data types.
     Typed(OneOrMany<InstanceType>),
 }
 
@@ -230,6 +168,11 @@ pub trait QueryableSchema {
     fn get_attributes(&self, key: &str) -> Option<OneOrMany<CustomAttribute>>;
     fn get_attribute(&self, key: &str) -> Result<Option<CustomAttribute>, QueryError>;
     fn has_flag_attribute(&self, key: &str) -> Result<bool, QueryError>;
+    fn as_schema_object(&self) -> &SchemaObject;
+
+    fn reference(&self) -> Option<&str> {
+        self.as_schema_object().reference.as_deref()
+    }
 }
 
 impl<T> QueryableSchema for &T
@@ -259,22 +202,15 @@ where
     fn has_flag_attribute(&self, key: &str) -> Result<bool, QueryError> {
         (*self).has_flag_attribute(key)
     }
+
+    fn as_schema_object(&self) -> &SchemaObject {
+        (*self).as_schema_object()
+    }
 }
 
 impl QueryableSchema for &SchemaObject {
     fn schema_type(&self) -> SchemaType<'_> {
-        // TODO: Technically speaking, it is allowed to use the "X of" schema types in conjunction
-        // with other schema types i.e. `allOf` in conjunction with specifying a `type`.
-        //
-        // Right now, the configuration schema codegen should not actually be emitting anything like
-        // this, so our logic below is written against what we generate, not against what is
-        // technically possible. This _may_ need to change in the future if we end up using any "X
-        // of" schema composition mechanisms for richer validation (i.e. sticking special validation
-        // logic in various subschemas under `allOf`, while defining the main data schema via
-        // `type`, etc.)
         if let Some(subschemas) = self.subschemas.as_ref() {
-            // Of all the possible "subschema" validation mechanism, we only support `allOf` and
-            // `oneOf`, based on what the configuration schema codegen will spit out.
             if let Some(all_of) = subschemas.all_of.as_ref() {
                 return SchemaType::AllOf(all_of.iter().map(schema_to_simple_schema).collect());
             } else if let Some(one_of) = subschemas.one_of.as_ref() {
@@ -319,29 +255,25 @@ impl QueryableSchema for &SchemaObject {
     }
 
     fn get_attributes(&self, key: &str) -> Option<OneOrMany<CustomAttribute>> {
-        self.extensions.get(constants::METADATA)
+        self.extensions
+            .get(constants::METADATA)
             .map(|metadata| match metadata {
                 Value::Object(attributes) => attributes,
                 _ => panic!("Found metadata extension in schema that was not of type 'object'."),
             })
             .and_then(|attributes| attributes.get(key))
-            .map(|attribute| match attribute {
-                Value::Bool(b) => match b {
-                    true => OneOrMany::One(CustomAttribute::flag(key)),
-                    false => panic!("Custom attribute flags should never be false."),
-                },
-                Value::String(s) => OneOrMany::One(CustomAttribute::kv(key, s)),
-                Value::Array(values) => {
-                    let mapped = values.iter()
-                        .map(|value| if let Value::String(s) = value {
-                            CustomAttribute::kv(key, s)
-                        } else {
-                            panic!("Custom attribute key/value pair had array of values with a non-string value.")
-                        })
-                        .collect();
-                    OneOrMany::Many(mapped)
-                },
-                _ => panic!("Custom attribute had unexpected non-flag/non-KV value."),
+            .and_then(|attribute| match attribute {
+                Value::Bool(true) => Some(OneOrMany::One(CustomAttribute::flag(key))),
+                Value::Bool(false) => None,
+                Value::String(s) => Some(OneOrMany::One(CustomAttribute::kv(key, s))),
+                Value::Array(values) => Some(OneOrMany::Many(
+                    values
+                        .iter()
+                        .cloned()
+                        .map(|value| CustomAttribute::kv(key, value))
+                        .collect(),
+                )),
+                value => Some(OneOrMany::One(CustomAttribute::kv(key, value.clone()))),
             })
     }
 
@@ -367,6 +299,10 @@ impl QueryableSchema for &SchemaObject {
                 }
             })
     }
+
+    fn as_schema_object(&self) -> &SchemaObject {
+        self
+    }
 }
 
 pub struct SimpleSchema<'a> {
@@ -374,6 +310,10 @@ pub struct SimpleSchema<'a> {
 }
 
 impl<'a> SimpleSchema<'a> {
+    pub fn from_schema(schema: &'a Schema) -> Self {
+        schema_to_simple_schema(schema)
+    }
+
     pub fn into_inner(self) -> &'a SchemaObject {
         self.schema
     }
@@ -409,6 +349,10 @@ impl QueryableSchema for SimpleSchema<'_> {
     fn has_flag_attribute(&self, key: &str) -> Result<bool, QueryError> {
         self.schema.has_flag_attribute(key)
     }
+
+    fn as_schema_object(&self) -> &SchemaObject {
+        self.schema
+    }
 }
 
 fn schema_to_simple_schema(schema: &Schema) -> SimpleSchema<'_> {
@@ -416,8 +360,8 @@ fn schema_to_simple_schema(schema: &Schema) -> SimpleSchema<'_> {
     static FALSE_SCHEMA_OBJECT: OnceLock<SchemaObject> = OnceLock::new();
 
     let schema_object = match schema {
-        Schema::Bool(bool) => {
-            if *bool {
+        Schema::Bool(boolean) => {
+            if *boolean {
                 TRUE_SCHEMA_OBJECT.get_or_init(|| Schema::Bool(true).into_object())
             } else {
                 FALSE_SCHEMA_OBJECT.get_or_init(|| Schema::Bool(false).into_object())
